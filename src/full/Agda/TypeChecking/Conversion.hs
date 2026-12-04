@@ -635,7 +635,9 @@ cheapTerm a b = do
       (Con c _ es, Con d _ fs) | c == d -> cheapElims es fs
       (MetaV x es, MetaV y fs) | x == y -> cheapElims es fs
       (Lit (LitNat x), Lit (LitNat y)) ->
-        pure (0 <= x && x <= 1024 && 0 <= y && y <= 1024 && x == y)
+        pure (0 <= x && x <= 18446744073709551615 && 0 <= y && y <= 18446744073709551615 && x == y)
+      (FLam ai (Abs _ x), FLam bi (Abs _ y)) | SynEq.sameSyntacticArgInfo ai bi -> cheapTerm x y
+      (FLam ai (NoAbs _ x), FLam bi (NoAbs _ y)) | SynEq.sameSyntacticArgInfo ai bi -> cheapTerm x y
       (DontCare x, DontCare y) -> cheapTerm x y
       _ -> do
         x <- cheapReduce a
@@ -656,6 +658,20 @@ cheapReduce (Def f es) = do
   allowed <- lift $ viewTC eAllowedReductions
   permitted <- lift $ shouldReduceDef f
   case (theDef info, getSort $ defType info) of
+    (Function{ funClauses = [cl] }, s)
+      | permitted, defCopy info, not (isIrrelevant info), knownNonProp s
+      , FunctionReductions `SmallSet.member` allowed
+      , length (take 33 es) <= 32
+      , length (take 33 (namedClausePats cl)) <= 32
+      , length es >= length (namedClausePats cl)
+      , all variablePattern (namedClausePats cl)
+      , all isApplication es -> do
+          small <- maybe (pure False) cheapCopyBody (clauseBody cl)
+          if not small then pure Nothing else do
+            result <- lift $ reduceDefCopy f es
+            case result of
+              YesReduction _ t -> pure (Just t)
+              NoReduction _ -> pure Nothing
     (def@Function{ funClauses = _ : _, funCompiled = Just (CC.Done _ _ xs (Var 0 []))
                  , funTerminates = Just True }, s)
       | permitted, not (defCopy info), not (isIrrelevant info)
@@ -670,6 +686,11 @@ cheapReduce (Def f es) = do
       , x >= 0, x <= 1024, y >= 0, y <= 1024 -> pure $ Just $ Lit $ LitNat (x + y)
     _ -> pure Nothing
   where
+    variablePattern p = case namedArg p of
+      VarP{} -> True
+      _ -> False
+    isApplication Apply{} = True
+    isApplication _ = False
     knownNonProp s@Univ{} = not (isProp s)
     knownNonProp s@Inf{} = not (isProp s)
     knownNonProp _ = False
@@ -679,6 +700,24 @@ cheapReduce (Def f es) = do
       if fuel then arguments xs ys (Just x) else pure Nothing
     arguments _ _ _ = pure Nothing
 cheapReduce _ = pure Nothing
+
+-- Only inspect small first-order copy bodies.  This budget is shared with
+-- the surrounding syntactic walk.
+cheapCopyBody :: Term -> CheapComparison Bool
+cheapCopyBody t = do
+  fuel <- cheapStep
+  if not fuel then pure False else case t of
+    Var _ es -> bodyElims es
+    Def _ es -> bodyElims es
+    Con _ _ es -> bodyElims es
+    Lit (LitNat n) -> pure (n >= 0 && n <= 18446744073709551615)
+    _ -> pure False
+  where
+    bodyElims [] = pure True
+    bodyElims (Apply (Arg _ v) : es) = do
+      b <- cheapCopyBody v
+      if b then bodyElims es else pure False
+    bodyElims _ = pure False
 
 compareAtomReduced :: Comparison -> CompareAs -> Term -> Term -> TCM ()
 compareAtomReduced cmp t m n =
